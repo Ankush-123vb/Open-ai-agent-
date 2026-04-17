@@ -1,0 +1,173 @@
+// ============================================================
+// AgentService.kt — Foreground Service for OpenClaw Agent
+// Runs Node.js via Process (shell) or libnode JNI
+// ============================================================
+package com.openclaw.agent
+
+import android.app.*
+import android.content.Intent
+import android.os.*
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import java.io.*
+
+class AgentService : Service() {
+
+    private val binder = LocalBinder()
+    private var agentProcess: Process? = null
+    private var running = false
+    private val TAG = "AgentService"
+
+    // ── Binder for MainActivity ───────────────────────────
+    inner class LocalBinder : Binder() {
+        fun getService(): AgentService = this@AgentService
+    }
+
+    override fun onBind(intent: Intent): IBinder = binder
+
+    // ── Service Lifecycle ─────────────────────────────────
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        startForeground(NOTIF_ID, buildNotification("Starting..."))
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.getStringExtra("action")) {
+            "start" -> startAgent()
+            "stop"  -> { stop(); stopSelf() }
+        }
+        // STICKY: system will restart this service if killed
+        return START_STICKY
+    }
+
+    // ── Agent Execution ───────────────────────────────────
+    fun startAgent() {
+        if (running) return
+        running = true
+        updateNotification("Running")
+
+        Thread {
+            try {
+                val nodeDir  = File(filesDir, "node")
+                val agentDir = File(filesDir, "openclaw")
+                val nodeBin  = File(nodeDir, "bin/node")
+                val indexJs  = File(agentDir, "index.js")
+
+                if (!nodeBin.exists()) {
+                    Log.e(TAG, "Node binary not found. Run install first.")
+                    stop(); return@Thread
+                }
+
+                // Build environment: PATH, NODE_OPTIONS, PORT
+                val env = arrayOf(
+                    "PATH=${nodeDir.absolutePath}/bin:${System.getenv("PATH")}",
+                    "HOME=${filesDir.absolutePath}",
+                    "NODE_ENV=production",
+                    "NODE_OPTIONS=--max-old-space-size=256 --optimize-for-size",
+                    "PORT=3000",
+                    "HOST=127.0.0.1",
+                    "UV_THREADPOOL_SIZE=2"
+                )
+
+                agentProcess = ProcessBuilder(
+                    nodeBin.absolutePath,
+                    "--require", "dotenv/config",
+                    indexJs.absolutePath
+                )
+                    .directory(agentDir)
+                    .redirectErrorStream(true)
+                    .apply { environment().putAll(env.associate { it.split("=", limit = 2).let { p -> p[0] to p[1] } }) }
+                    .start()
+
+                // Stream logs to logcat
+                val logReader = BufferedReader(InputStreamReader(agentProcess!!.inputStream))
+                var line: String?
+                val logFile = File(filesDir, "openclaw.log")
+                logFile.bufferedWriter().use { writer ->
+                    while (logReader.readLine().also { line = it } != null) {
+                        Log.d(TAG, line!!)
+                        writer.write("${System.currentTimeMillis()} $line\n")
+                    }
+                }
+
+                val exitCode = agentProcess!!.waitFor()
+                Log.w(TAG, "Agent exited with code $exitCode")
+                running = false
+
+                // Auto-restart after 5s if service still alive
+                if (exitCode != 0) {
+                    updateNotification("Restarting...")
+                    Thread.sleep(5000)
+                    startAgent()
+                }
+
+            } catch (e: Exception) {
+                Log.e(TAG, "Agent error: ${e.message}")
+                running = false
+                updateNotification("Error: ${e.message?.take(40)}")
+            }
+        }.start()
+    }
+
+    fun stop() {
+        running = false
+        agentProcess?.destroy()
+        agentProcess = null
+        updateNotification("Stopped")
+    }
+
+    fun isRunning(): Boolean = running && agentProcess?.isAlive == true
+
+    // ── Notification ──────────────────────────────────────
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID, "OpenClaw Agent",
+                NotificationManager.IMPORTANCE_LOW   // Silent, no sound
+            ).apply {
+                description = "Background AI agent"
+                setShowBadge(false)
+            }
+            getSystemService(NotificationManager::class.java)
+                .createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(status: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this, 1,
+            Intent(this, AgentService::class.java).putExtra("action", "stop"),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("OpenClaw Agent")
+            .setContentText(status)
+            .setSmallIcon(R.drawable.ic_agent)      // add 24dp vector drawable
+            .setContentIntent(openIntent)
+            .addAction(R.drawable.ic_stop, "Stop", stopIntent)
+            .setOngoing(true)
+            .setSilent(true)
+            .build()
+    }
+
+    private fun updateNotification(status: String) {
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIF_ID, buildNotification(status))
+    }
+
+    override fun onDestroy() {
+        stop()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val CHANNEL_ID = "openclaw_service"
+        const val NOTIF_ID   = 1337
+    }
+}
